@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SOL Up/Down — прогноз для Polymarket</title>
+<style>
+:root{--bg:#f6f7f9;--card:#fff;--tx:#14171c;--mu:#6b7280;--bd:#e3e6ea;--up:#0f9d58;--dn:#d93025;--ac:#6d4aff;color-scheme:light}
+@media(prefers-color-scheme:dark){:root{--bg:#0e1013;--card:#171a1f;--tx:#e8eaed;--mu:#9aa0a6;--bd:#2a2e35;--up:#34c77b;--dn:#f0605a;--ac:#9a82ff;color-scheme:dark}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--tx);font:15px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;padding:16px;max-width:1000px;margin:auto}
+h1{font-size:20px;margin:4px 0 2px}h2{font-size:16px;margin:0}
+.mu{color:var(--mu)}.err{color:var(--dn)}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:14px;padding:14px;margin:12px 0}
+.ctl{display:flex;flex-wrap:wrap;gap:10px;align-items:end}
+label{display:flex;flex-direction:column;font-size:12px;color:var(--mu);gap:3px}
+input,select{background:var(--bg);color:var(--tx);border:1px solid var(--bd);border-radius:8px;padding:7px 9px;width:92px;font:inherit}
+button{background:var(--ac);color:#fff;border:0;border-radius:10px;padding:9px 16px;font:inherit;font-weight:600;cursor:pointer}
+button:disabled{opacity:.5;cursor:wait}
+#cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:12px}
+#cards .card{margin:0}
+.big{font-size:34px;font-weight:700;margin:8px 0 4px}
+.bar{position:relative;height:8px;background:var(--bd);border-radius:6px;margin:6px 0 10px}
+.bar i{position:absolute;left:0;top:0;bottom:0;background:var(--ac);border-radius:6px}
+.bar b{position:absolute;top:-4px;width:2px;height:16px;background:var(--tx)}
+.chip{display:inline-block;padding:3px 10px;border-radius:20px;font-weight:600;border:1px solid var(--bd)}
+.sm{font-size:13px;margin-top:8px;border-top:1px solid var(--bd);padding-top:8px}
+</style>
+</head>
+<body>
+<h1>SOL Up/Down — окна Polymarket 5м · 15м · 1ч</h1>
+<div class="mu">Данные Binance берутся прямо в браузере, модель (логистическая регрессия) обучается тут же.</div>
+
+<div class="card ctl">
+  <label>История<select id="days"><option value="3">3 дня</option><option value="7" selected>7 дней</option><option value="14">14 дней</option><option value="30">30 дней</option></select></label>
+  <label>Комиссия/контракт<input id="fee" type="number" step="0.005" value="0.02" oninput="render()"></label>
+  <label>Порог сигнала<input id="thr" type="number" step="0.01" value="0.04" oninput="render()"></label>
+  <label>Цена Up, 5м<input id="up5" type="number" step="0.01" min="0" max="1" placeholder="0.52" oninput="render()"></label>
+  <label>Цена Up, 15м<input id="up15" type="number" step="0.01" min="0" max="1" placeholder="0.50" oninput="render()"></label>
+  <label>Цена Up, 1ч<input id="up60" type="number" step="0.01" min="0" max="1" placeholder="0.48" oninput="render()"></label>
+  <button id="go" onclick="train()">Обучить и запустить</button>
+</div>
+<div id="st" class="mu">Нажмите «Обучить и запустить».</div>
+<div id="cards" style="margin-top:12px"></div>
+
+<div class="card sm mu">
+  P(Up) — вероятность, что цена в конце окна ≥ цены в начале. Чёрная отметка на шкале — «наивная» вероятность (движение без дрейфа), её примерно и закладывает рынок. Ставка имеет смысл, только если ваша вероятность выше цены контракта плюс комиссия. Старт окна приближён ценой закрытия предыдущей минуты на Binance; проверьте правила конкретного рынка Polymarket. Это не финансовая рекомендация: на 5–15 минутах преимущество над рынком обычно мало или отсутствует.
+</div>
+
+<script>
+const H=[5,15,60],BASES=['https://data-api.binance.vision','https://api.binance.com','https://api.binance.us'];
+const F2=['lr1','ret3','ret5','ret15','ret60','rsi14','macd_h','bb_pos','vwap_dist','vol15','vol60','vol_ratio','vol_z','taker5','taker15','btc_ret1','btc_ret5','btc_ret15','rel5','hsin','hcos'];
+const $=id=>document.getElementById(id);
+let models={},last=null,timer=null,busy=false,bi=0;
+const st=(t,e)=>{$('st').textContent=t;$('st').className=e?'err':'mu'};
+const tick=()=>new Promise(r=>setTimeout(r,30));
+const cl=x=>Math.min(1-1e-4,Math.max(1e-4,x));
+const pc=x=>(x*100).toFixed(1)+'%';
+const sg=x=>(x>=0?'+':'')+x.toFixed(3);
+
+// ── математика ──
+function erf(x){const s=Math.sign(x);x=Math.abs(x);const t=1/(1+0.3275911*x);
+  const p=((((1.061405429*t-1.453152027)*t+1.421413741)*t-0.284496736)*t+0.254829592)*t;return s*(1-p*Math.exp(-x*x))}
+const ndtr=z=>.5*(1+erf(z/Math.SQRT2));
+const mean=(a,s,e)=>{let x=0;for(let i=s;i<e;i++)x+=a[i];return x/(e-s)};
+const sum=(a,s,e)=>{let x=0;for(let i=s;i<e;i++)x+=a[i];return x};
+const sd=(a,s,e)=>{const m=mean(a,s,e);let x=0;for(let i=s;i<e;i++)x+=(a[i]-m)**2;return Math.sqrt(x/(e-s-1))};
+function rol(a,n,f){const o=new Float64Array(a.length).fill(NaN);for(let i=n-1;i<a.length;i++)o[i]=f(a,i-n+1,i+1);return o}
+
+// ── данные Binance ──
+async function api(p){let err;for(let a=0;a<BASES.length;a++){const k=(bi+a)%BASES.length;
+  try{const r=await fetch(BASES[k]+p);if(r.ok){bi=k;return r.json()}err=`${BASES[k]}: HTTP ${r.status}`}catch(e){err=`${BASES[k]}: ${e.message}`}}
+  throw new Error('Binance недоступен ('+err+')')}
+const parse=d=>d.map(r=>({t:+r[0],c:+r[4],v:+r[5],ct:+r[6],tb:+r[9]}));
+async function hist(sym,days){const now=Date.now();let t=now-days*864e5,out=[];
+  while(t<now-6e4){const d=await api(`/api/v3/klines?symbol=${sym}&interval=1m&startTime=${t}&limit=1000`);
+    if(!d.length)break;out.push(...parse(d));t=out[out.length-1].t+6e4;st(`Загружаю ${sym}: ${out.length} свечей…`);if(d.length<1000)break}
+  return out.filter(k=>k.ct<now)}
+async function recent(sym){const d=await api(`/api/v3/klines?symbol=${sym}&interval=1m&limit=700`);const now=Date.now();return parse(d).filter(k=>k.ct<now)}
+function grid(k,t0,t1){const n=(t1-t0)/6e4+1,m=new Map(k.map(x=>[x.t,x])),c=new Float64Array(n),v=new Float64Array(n),tb=new Float64Array(n);let p=NaN;
+  for(let i=0;i<n;i++){const x=m.get(t0+i*6e4);if(x){p=x.c;v[i]=x.v;tb[i]=x.tb}c[i]=p}
+  const fv=c.find(x=>!isNaN(x));for(let i=0;i<n&&isNaN(c[i]);i++)c[i]=fv;return{c,v,tb}}
+function align(s,b){if(!s.length||!b.length)throw new Error('нет данных');
+  const t0=Math.max(s[0].t,b[0].t),t1=Math.min(s[s.length-1].t,b[b.length-1].t);return{S:grid(s,t0,t1),B:grid(b,t0,t1),t0}}
+
+// ── признаки ──
+function baseFeat(S,B,t0){const n=S.c.length,c=S.c,v=S.v,L=a=>Float64Array.from(a,Math.log),lc=L(c),lb=L(B.c);
+  const dif=(a,k)=>{const o=new Float64Array(n).fill(NaN);for(let i=k;i<n;i++)o[i]=a[i]-a[i-k];return o};
+  const ema=(a,sp)=>{const al=2/(sp+1),o=new Float64Array(n);o[0]=a[0];for(let i=1;i<n;i++)o[i]=al*a[i]+(1-al)*o[i-1];return o};
+  const f={lr1:dif(lc,1)};for(const k of[3,5,15,60])f['ret'+k]=dif(lc,k);
+  f.vol15=rol(f.lr1,15,sd);f.vol60=rol(f.lr1,60,sd);f.vol_ratio=f.vol15.map((x,i)=>x/(f.vol60[i]+1e-12));
+  const d=dif(c,1),up=ema(d.map(x=>x>0?x:0),27),dn=ema(d.map(x=>x<0?-x:0),27);
+  f.rsi14=up.map((x,i)=>100-100/(1+x/(dn[i]+1e-12)));
+  const e12=ema(c,12),e26=ema(c,26),mac=e12.map((x,i)=>x-e26[i]),sig=ema(mac,9);
+  f.macd_h=mac.map((x,i)=>(x-sig[i])/c[i]);
+  const ma=rol(c,20,mean),s20=rol(c,20,sd);f.bb_pos=c.map((x,i)=>(x-ma[i])/(2*s20[i]+1e-12));
+  const pv=c.map((x,i)=>x*v[i]),vw=rol(pv,60,sum),vs=rol(v,60,sum);
+  f.vwap_dist=c.map((x,i)=>Math.log(x/(vw[i]/(vs[i]+1e-12))));
+  const vm=rol(v,60,mean),vd=rol(v,60,sd);f.vol_z=v.map((x,i)=>(x-vm[i])/(vd[i]+1e-12));
+  for(const k of[5,15]){const a=rol(S.tb,k,sum),b=rol(v,k,sum);f['taker'+k]=a.map((x,i)=>x/(b[i]+1e-12)-.5)}
+  f.btc_ret1=dif(lb,1);f.btc_ret5=dif(lb,5);f.btc_ret15=dif(lb,15);f.rel5=f.ret5.map((x,i)=>x-f.btc_ret5[i]);
+  const ph=Float64Array.from({length:n},(_,i)=>2*Math.PI*(((t0/6e4+i)%1440)/1440));
+  f.hsin=ph.map(Math.sin);f.hcos=ph.map(Math.cos);return f}
+
+// Строка i = момент закрытия свечи i. k минут окна прошло, rem осталось.
+function mk(f,S,B,t0,h,i){const n=S.c.length,m1=t0/6e4+i+1,k=m1%h,rem=h-k,si=i-k,ei=i+rem;if(si<0)return null;
+  const s0=S.c[si],ret=Math.log(S.c[i]/s0),z=ret/(Math.max(f.vol60[i],1e-5)*Math.sqrt(rem));
+  const x=[k/h,rem,ret,Math.log(B.c[i]/B.c[si]),z,...F2.map(nm=>f[nm][i])];
+  if(x.some(q=>!isFinite(q)))return null;
+  return{x,pn:ndtr(z),g:Math.floor(m1/h),y:ei<n?+(S.c[ei]>=s0):null,k,ret,st:s0}}
+
+// ── логистическая регрессия (Adam, L2) ──
+function fit(R){const N=R.length,D=R[0].x.length,mu=new Float64Array(D),s=new Float64Array(D);
+  for(const r of R)for(let j=0;j<D;j++)mu[j]+=r.x[j]/N;
+  for(const r of R)for(let j=0;j<D;j++)s[j]+=(r.x[j]-mu[j])**2/N;
+  for(let j=0;j<D;j++)s[j]=Math.sqrt(s[j])||1;
+  const X=new Float64Array(N*D),y=Float64Array.from(R,r=>r.y);
+  R.forEach((r,i)=>{for(let j=0;j<D;j++)X[i*D+j]=(r.x[j]-mu[j])/s[j]});
+  const w=new Float64Array(D),mw=new Float64Array(D),vw=new Float64Array(D),lam=1/(.05*N);let b=0,mb=0,vb=0;
+  for(let it=1;it<=250;it++){const g=new Float64Array(D);let gb=0;
+    for(let i=0;i<N;i++){let z=b;const o=i*D;for(let j=0;j<D;j++)z+=w[j]*X[o+j];
+      const e=1/(1+Math.exp(-z))-y[i];gb+=e;for(let j=0;j<D;j++)g[j]+=e*X[o+j]}
+    const c1=1-.9**it,c2=1-.999**it;
+    for(let j=0;j<D;j++){const gj=g[j]/N+lam*w[j];mw[j]=.9*mw[j]+.1*gj;vw[j]=.999*vw[j]+.001*gj*gj;
+      w[j]-=.05*(mw[j]/c1)/(Math.sqrt(vw[j]/c2)+1e-8)}
+    const g0=gb/N;mb=.9*mb+.1*g0;vb=.999*vb+.001*g0*g0;b-=.05*(mb/c1)/(Math.sqrt(vb/c2)+1e-8)}
+  return{w,b,mu,s}}
+function pr(m,x){let z=m.b;for(let j=0;j<x.length;j++)z+=m.w[j]*(x[j]-m.mu[j])/m.s[j];return 1/(1+Math.exp(-z))}
+
+function bt(te,p,fee,thr){const seen=new Set();let n=0,w=0,pnl=0,stake=0;
+  te.forEach((r,i)=>{const q=Math.min(.97,Math.max(.03,r.pn));if(Math.abs(p[i]-q)<=thr||seen.has(r.g))return;seen.add(r.g);
+    const up=p[i]>q,price=up?q:1-q,win=up?r.y===1:r.y===0;n++;w+=win;pnl+=win-price-fee;stake+=price+fee});
+  return{n,wr:n?w/n:0,roi:n?pnl/stake:0}}
+
+function evalFit(R,h){const n=R.length,i2=Math.floor(n*.8),te=R.slice(i2+h),m=fit(R.slice(0,i2));
+  const p=te.map(r=>pr(m,r.x)),pn=te.map(r=>cl(r.pn)),y=te.map(r=>r.y);
+  const ll=q=>-y.reduce((s,yy,i)=>s+Math.log(yy?cl(q[i]):1-cl(q[i])),0)/y.length;
+  const ac=q=>y.reduce((s,yy,i)=>s+((q[i]>.5)===!!yy),0)/y.length;
+  return{m:fit(R),te,p,llm:ll(p),lln:ll(pn),accm:ac(p),accn:ac(pn),n:te.length}}
+
+// ── основной поток ──
+async function train(){if(busy)return;busy=true;$('go').disabled=true;
+  try{const days=+$('days').value;st('Загружаю свечи SOL и BTC…');
+    const[s,b]=await Promise.all([hist('SOLUSDT',days),hist('BTCUSDT',days)]);
+    const{S,B,t0}=align(s,b),f=baseFeat(S,B,t0);models={};
+    for(const h of H){st(`Обучаю модель для окна ${h} мин…`);await tick();
+      const R=[];for(let i=0;i<S.c.length;i++){const r=mk(f,S,B,t0,h,i);if(r&&r.y!==null)R.push(r)}
+      if(R.length<3000)throw new Error('мало данных, увеличьте историю');models[h]=evalFit(R,h)}
+    await live();clearInterval(timer);timer=setInterval(live,15000)}
+  catch(e){st('Ошибка: '+e.message,1)}finally{busy=false;$('go').disabled=false}}
+
+async function live(){try{const[s,b]=await Promise.all([recent('SOLUSDT'),recent('BTCUSDT')]);
+    const{S,B,t0}=align(s,b),f=baseFeat(S,B,t0),i=S.c.length-1;last={r:{}};
+    for(const h of H)last.r[h]=mk(f,S,B,t0,h,i);
+    const t=new Date(t0+i*6e4+6e4).toISOString().slice(11,19);
+    st(`SOL $${S.c[i].toFixed(3)} · данные до ${t} UTC · обновление каждые 15 с`);render()}
+  catch(e){st('Ошибка: '+e.message,1)}}
+
+function render(){const fee=+$('fee').value||0,thr=+$('thr').value||0;
+  $('cards').innerHTML=H.map(h=>{const m=models[h],r=last&&last.r[h];
+    if(!m)return`<div class="card"><h2>Окно ${h} мин</h2><p class="mu">Нужно обучить модель.</p></div>`;
+    if(!r)return`<div class="card"><h2>Окно ${h} мин</h2><p class="mu">Недостаточно данных для прогноза.</p></div>`;
+    const p=pr(m.m,r.x),pn=r.pn,d=p-pn,sig=Math.abs(d)>thr?(d>0?'Up':'Down'):'Нет сигнала',
+      col=sig==='Up'?'var(--up)':sig==='Down'?'var(--dn)':'var(--mu)',q=parseFloat($('up'+h).value),
+      edge=m.lln-m.llm,b=bt(m.te,m.p,fee,thr);
+    const ev=q>0&&q<1?`<div class="sm">EV на контракт: Up <b>${sg(p-q-fee)}</b> · Down <b>${sg(q-p-fee)}</b></div>`:'';
+    return`<div class="card"><h2>Окно ${h} мин</h2>
+      <div class="mu">прошло ${r.k} из ${h} мин · старт $${r.st.toFixed(3)} · Δ ${(r.ret*100).toFixed(3)}%</div>
+      <div class="big">${pc(p)} <span class="mu" style="font-size:14px;font-weight:400">P(Up) модель</span></div>
+      <div class="bar"><i style="width:${p*100}%"></i><b style="left:${pn*100}%"></b></div>
+      <div>Наивная: ${pc(pn)} · разница ${(d*100>=0?'+':'')+(d*100).toFixed(1)} п.п. &nbsp;<span class="chip" style="color:${col}">${sig}</span></div>${ev}
+      <div class="sm mu">Тест (${m.n} строк): logloss модель ${m.llm.toFixed(4)} vs наивная ${m.lln.toFixed(4)}, преимущество ${sg(edge)}${edge<.0005?' — <b>практически нет</b>':''}.<br>
+      Точность ${pc(m.accm)} vs ${pc(m.accn)}. Бэктест: ${b.n?`${b.n} сделок, винрейт ${pc(b.wr)}, ROI ${(b.roi*100).toFixed(1)}%`:'сигналов нет'}.</div></div>`}).join('')}
+render();
+</script>
+</body>
+</html>
